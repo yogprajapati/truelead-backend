@@ -11,8 +11,6 @@ import (
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
 	"google.golang.org/genai"
-
-	"github.com/yogprajapati/sales-agentic/llm"
 )
 
 // GSTLookupArgs is the input to the gst_lookup ADK tool.
@@ -56,12 +54,13 @@ const GSTUnavailable = "data unavailable"
 // derived directly from the GSTIN's own structure.
 type GSTTool struct {
 	search    *SearchTool
-	extractor *llm.AzureModel
+	extractor model.LLM
 }
 
 // NewGSTTool builds a GSTTool. extractor should be a fast/cheap model
-// (e.g. gpt-4o-mini) since extraction is a small, frequent, low-stakes call.
-func NewGSTTool(search *SearchTool, extractor *llm.AzureModel) *GSTTool {
+// (e.g. gemini-2.5-flash-lite) since extraction is a small, frequent,
+// low-stakes call.
+func NewGSTTool(search *SearchTool, extractor model.LLM) *GSTTool {
 	return &GSTTool{search: search, extractor: extractor}
 }
 
@@ -145,7 +144,7 @@ func (g *GSTTool) extract(ctx context.Context, args GSTLookupArgs, results []Sea
 			return GSTLookupResult{}, fmt.Errorf("gst extraction: empty response")
 		}
 		var result GSTLookupResult
-		if err := json.Unmarshal([]byte(stripJSONFences(resp.Content.Parts[0].Text)), &result); err != nil {
+		if err := json.Unmarshal([]byte(StripJSONFences(resp.Content.Parts[0].Text)), &result); err != nil {
 			return GSTLookupResult{}, fmt.Errorf("gst extraction: parse JSON: %w", err)
 		}
 		return result, nil
@@ -153,9 +152,12 @@ func (g *GSTTool) extract(ctx context.Context, args GSTLookupArgs, results []Sea
 	return GSTLookupResult{}, fmt.Errorf("gst extraction: no response")
 }
 
-// stripJSONFences removes a markdown code fence an LLM might wrap its JSON
-// reply in (e.g. "```json\n{...}\n```").
-func stripJSONFences(text string) string {
+// StripJSONFences removes a markdown code fence an LLM might wrap its JSON
+// reply in (e.g. "```json\n{...}\n```"). Gemini models do this noticeably
+// more often than the Azure OpenAI models this system originally targeted,
+// so every call site that parses a "reply with ONLY JSON"-instructed LLM
+// response needs this, not just this package's own use.
+func StripJSONFences(text string) string {
 	text = strings.TrimSpace(text)
 	text = strings.TrimPrefix(text, "```json")
 	text = strings.TrimPrefix(text, "```")

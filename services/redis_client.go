@@ -8,7 +8,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
-	"github.com/yogprajapati/sales-agentic/config"
+	"github.com/yogprajapati/truelead-backend/config"
 )
 
 // NewRedisClient connects to Redis and verifies connectivity with a ping,

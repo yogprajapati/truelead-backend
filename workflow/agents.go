@@ -87,7 +87,7 @@ func NewReportAgent(m model.LLM) (agent.Agent, error) {
 // agent is instructed to reply with, separating its two sections. Parsing
 // this (see workflow/nodes.go) is far more reliable than trying to infer
 // the split from free-form text, and simpler than wiring structured
-// OutputSchema support through the Azure model adapter, which doesn't yet
+// OutputSchema support through the model layer, which doesn't yet
 // pass response-format hints down to the underlying API — a fast-follow if
 // this delimiter approach ever proves unreliable in practice.
 const RecommendationSectionMarker = "EMAIL:"

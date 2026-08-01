@@ -3,6 +3,7 @@ package handlers
 import (
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 
@@ -11,8 +12,8 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 
-	"github.com/yogprajapati/sales-agentic/models"
-	"github.com/yogprajapati/sales-agentic/response"
+	"github.com/yogprajapati/truelead-backend/models"
+	"github.com/yogprajapati/truelead-backend/response"
 )
 
 // startBatch kicks off background enrichment for every lead in a batch by
@@ -313,5 +314,127 @@ func (a *API) reviewLead(c *gin.Context) {
 	response.SendSuccess(c, gin.H{
 		"lead_id":       leadID.Hex(),
 		"review_status": status,
+	}, http.StatusOK)
+}
+
+// retryLead re-enqueues a single failed lead for enrichment. The state
+// transition (failed -> pending) happens atomically in
+// MongoRepo.RetryLead, which doubles as this endpoint's idempotency guard:
+// a second concurrent click finds the lead no longer in "failed" status
+// and gets a 409 instead of enqueuing a duplicate run. A lead can be
+// manually retried at most models.MaxManualLeadRetries times, independent
+// of Asynq's own automatic retry budget within each attempt — see
+// models.MaxManualLeadRetries's doc comment for why.
+func (a *API) retryLead(c *gin.Context) {
+	userID, err := bson.ObjectIDFromHex(c.GetString("userID"))
+	if err != nil {
+		response.ThrowError(c, "invalid session", http.StatusUnauthorized)
+		return
+	}
+	leadID, err := bson.ObjectIDFromHex(c.Param("id"))
+	if err != nil {
+		response.ThrowError(c, "invalid lead id", http.StatusBadRequest)
+		return
+	}
+
+	ctx := c.Request.Context()
+
+	// A pre-check read, purely for a precise error message (not found vs.
+	// not owned vs. wrong state vs. retry cap reached) — RetryLead's own
+	// atomic filter is the actual guard against a race between this read
+	// and the update below.
+	existing, err := a.repo.GetLeadByID(ctx, leadID)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		response.ThrowError(c, "lead not found", http.StatusNotFound)
+		return
+	}
+	if err != nil {
+		response.ThrowError(c, "failed to load lead", http.StatusInternalServerError)
+		return
+	}
+	if existing.UserID != userID {
+		response.ThrowError(c, "lead does not belong to the authenticated user", http.StatusForbidden)
+		return
+	}
+	if existing.Status != models.LeadStatusFailed {
+		response.ThrowError(c, "lead is not in a failed state", http.StatusConflict)
+		return
+	}
+	if existing.ManualRetryCount >= models.MaxManualLeadRetries {
+		response.ThrowError(c, fmt.Sprintf("manual retry limit reached (max %d)", models.MaxManualLeadRetries), http.StatusTooManyRequests)
+		return
+	}
+
+	lead, err := a.repo.RetryLead(ctx, leadID, userID, models.MaxManualLeadRetries)
+	if err != nil {
+		response.ThrowError(c, "failed to retry lead", http.StatusInternalServerError)
+		return
+	}
+	if lead == nil {
+		// Someone else's request won the race between the pre-check above
+		// and this atomic transition (e.g. a second click landed first).
+		response.ThrowError(c, "lead is no longer eligible for retry", http.StatusConflict)
+		return
+	}
+
+	user, err := a.repo.GetUserByID(ctx, userID)
+	if err != nil {
+		response.ThrowError(c, "failed to load company profile", http.StatusInternalServerError)
+		return
+	}
+
+	if err := a.enrichmentQueue.EnqueueRetry(*lead, userID, companyProfileText(user)); err != nil {
+		response.ThrowError(c, "lead was marked pending but failed to enqueue — try retrying again", http.StatusInternalServerError)
+		return
+	}
+
+	response.SendSuccess(c, gin.H{
+		"lead_id":            leadID.Hex(),
+		"status":             lead.Status,
+		"manual_retry_count": lead.ManualRetryCount,
+	}, http.StatusAccepted)
+}
+
+// deleteLead permanently removes a lead the caller owns, along with its
+// research/financial/report/enrichment-run records, regardless of its
+// current status. See MongoRepo.DeleteLead's doc comment for the accepted
+// race with a task that's still actively mid-flight when this runs.
+// Naturally idempotent: deleting an already-deleted (or never-owned) lead
+// 404s rather than erroring, so a repeated or double-clicked request is
+// safe.
+func (a *API) deleteLead(c *gin.Context) {
+	userID, err := bson.ObjectIDFromHex(c.GetString("userID"))
+	if err != nil {
+		response.ThrowError(c, "invalid session", http.StatusUnauthorized)
+		return
+	}
+	leadID, err := bson.ObjectIDFromHex(c.Param("id"))
+	if err != nil {
+		response.ThrowError(c, "invalid lead id", http.StatusBadRequest)
+		return
+	}
+
+	ctx := c.Request.Context()
+
+	lead, err := a.repo.DeleteLead(ctx, leadID, userID)
+	if err != nil {
+		response.ThrowError(c, "failed to delete lead", http.StatusInternalServerError)
+		return
+	}
+	if lead == nil {
+		response.ThrowError(c, "lead not found", http.StatusNotFound)
+		return
+	}
+
+	if err := a.repo.DeleteLeadDependents(ctx, leadID); err != nil {
+		log.Printf("delete lead %s: cleanup dependents: %v", leadID.Hex(), err)
+	}
+	if err := a.repo.DecrementBatchTotalLeads(ctx, lead.BatchID); err != nil {
+		log.Printf("delete lead %s: decrement batch total: %v", leadID.Hex(), err)
+	}
+
+	response.SendSuccess(c, gin.H{
+		"lead_id": leadID.Hex(),
+		"deleted": true,
 	}, http.StatusOK)
 }

@@ -24,14 +24,17 @@ type Mongo struct {
 	ConnectTimeout time.Duration
 }
 
-// Azure holds Azure OpenAI connection settings.
-type Azure struct {
-	Endpoint        string
-	APIKey          string
-	APIVersion      string
-	DeploymentMini  string // gpt-4o-mini, used by most agents
-	DeploymentGPT4o string // gpt-4o, used for final report/email
-	RequestTimeout  time.Duration
+// Gemini holds Gemini API (Google AI Studio) connection settings.
+type Gemini struct {
+	APIKey string
+	// ModelFlashLite is used by the research and GST-extraction agents:
+	// high-volume, low-stakes calls that benefit most from Flash-Lite's
+	// larger free-tier daily quota.
+	ModelFlashLite string
+	// ModelFlash is used by the report and recommendation agents, where
+	// output quality matters more than request volume.
+	ModelFlash     string
+	RequestTimeout time.Duration
 }
 
 // Files holds file storage settings.
@@ -78,17 +81,43 @@ type Auth struct {
 	CookieDomain     string
 	CookieSecure     bool
 	FrontendOrigin   string
+
+	// PasswordResetSecret is a separate HMAC pepper (never JWTRefreshSecret)
+	// used to hash password-reset tokens — compromising one pepper must not
+	// compromise the other.
+	PasswordResetSecret   string
+	PasswordResetTokenTTL time.Duration
+}
+
+// SMTP holds settings for the plain-SMTP mailer (e.g. Gmail with an app
+// password, or any other SMTP relay) used to send password-reset emails.
+type SMTP struct {
+	Host     string
+	Port     int
+	Username string
+	Password string
+	// FromAddress is the raw envelope/header sender address. With Gmail
+	// (and most providers), this must be the authenticated account itself
+	// or a verified alias — Gmail rejects/rewrites a From address it
+	// doesn't recognize as belonging to the authenticated user, so this
+	// can't be an arbitrary made-up address.
+	FromAddress string
+	// FromName is the display name shown alongside FromAddress (e.g.
+	// "TrueLead <you@gmail.com>") — this is how the email looks branded
+	// without owning/verifying a real domain mailbox.
+	FromName string
 }
 
 // Config is the aggregated application configuration.
 type Config struct {
 	Server  Server
 	Mongo   Mongo
-	Azure   Azure
+	Gemini  Gemini
 	Files   Files
 	SerpApi SerpApi
 	Scraper Scraper
 	Auth    Auth
+	SMTP    SMTP
 	Redis   Redis
 
 	// MaxConcurrentEnrichments bounds how many leads' enrichment graphs run
@@ -129,13 +158,17 @@ func Load() (*Config, error) {
 			DBName:         getEnv("MONGO_DB_NAME", "sales_agentic"),
 			ConnectTimeout: getEnvDuration("MONGO_CONNECT_TIMEOUT", 10*time.Second),
 		},
-		Azure: Azure{
-			Endpoint:        requireEnv("AZURE_OPENAI_ENDPOINT"),
-			APIKey:          requireEnv("AZURE_OPENAI_API_KEY"),
-			APIVersion:      getEnv("AZURE_OPENAI_API_VERSION", "2024-10-21"),
-			DeploymentMini:  requireEnv("AZURE_OPENAI_DEPLOYMENT_MINI"),
-			DeploymentGPT4o: requireEnv("AZURE_OPENAI_DEPLOYMENT_GPT4O"),
-			RequestTimeout:  getEnvDuration("AZURE_OPENAI_REQUEST_TIMEOUT", 60*time.Second),
+		Gemini: Gemini{
+			APIKey: requireEnv("GEMINI_API_KEY"),
+			// "-latest" aliases, not pinned version numbers: a pinned model
+			// (e.g. gemini-2.5-flash) can 404 as "no longer available to
+			// new users" on a freshly created API key even while still
+			// listed in the API's ListModels — confirmed live against a
+			// real key. The aliases always resolve to Google's current
+			// recommended model instead.
+			ModelFlashLite: getEnv("GEMINI_MODEL_FLASH_LITE", "gemini-flash-lite-latest"),
+			ModelFlash:     getEnv("GEMINI_MODEL_FLASH", "gemini-flash-latest"),
+			RequestTimeout: getEnvDuration("GEMINI_REQUEST_TIMEOUT", 60*time.Second),
 		},
 		Files: Files{
 			UploadsDir:      getEnv("UPLOADS_DIR", "uploads"),
@@ -159,6 +192,17 @@ func Load() (*Config, error) {
 			CookieDomain:     getEnv("COOKIE_DOMAIN", "localhost"),
 			CookieSecure:     getEnvBool("COOKIE_SECURE", false),
 			FrontendOrigin:   getEnv("FRONTEND_ORIGIN", "http://localhost:3000"),
+
+			PasswordResetSecret:   requireEnv("PASSWORD_RESET_SECRET"),
+			PasswordResetTokenTTL: getEnvDuration("PASSWORD_RESET_TOKEN_TTL", 30*time.Minute),
+		},
+		SMTP: SMTP{
+			Host:        requireEnv("SMTP_HOST"),
+			Port:        int(getEnvInt64("SMTP_PORT", 587)),
+			Username:    requireEnv("SMTP_USERNAME"),
+			Password:    requireEnv("SMTP_PASSWORD"),
+			FromAddress: requireEnv("SMTP_FROM_ADDRESS"),
+			FromName:    getEnv("SMTP_FROM_NAME", "TrueLead"),
 		},
 		Redis: Redis{
 			Addr:       getEnv("REDIS_ADDR", "localhost:6379"),

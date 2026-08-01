@@ -12,7 +12,7 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 
-	"github.com/yogprajapati/sales-agentic/config"
+	"github.com/yogprajapati/truelead-backend/config"
 )
 
 // ErrInvalidAccessToken is returned by ParseAccessToken when the token is
@@ -29,23 +29,34 @@ type AccessClaims struct {
 }
 
 // TokenService issues and validates access tokens (short-lived, signed
-// JWTs) and refresh tokens (opaque random values, authenticated purely by
-// their hashed record in MongoDB — see services/mongo_repo_auth.go).
+// JWTs), refresh tokens, and password-reset tokens (the latter two are
+// opaque random values, authenticated purely by their hashed record in
+// MongoDB — see services/mongo_repo_auth.go and
+// services/mongo_repo_password_reset.go).
 type TokenService struct {
-	accessSecret  []byte
-	refreshPepper []byte
-	accessTTL     time.Duration
-	refreshTTL    time.Duration
+	accessSecret        []byte
+	refreshPepper       []byte
+	passwordResetPepper []byte
+	accessTTL           time.Duration
+	refreshTTL          time.Duration
+	passwordResetTTL    time.Duration
 }
 
 // NewTokenService builds a TokenService from the loaded Auth config.
 func NewTokenService(cfg config.Auth) *TokenService {
 	return &TokenService{
-		accessSecret:  []byte(cfg.JWTAccessSecret),
-		refreshPepper: []byte(cfg.JWTRefreshSecret),
-		accessTTL:     cfg.AccessTTL,
-		refreshTTL:    cfg.RefreshTTL,
+		accessSecret:        []byte(cfg.JWTAccessSecret),
+		refreshPepper:       []byte(cfg.JWTRefreshSecret),
+		passwordResetPepper: []byte(cfg.PasswordResetSecret),
+		accessTTL:           cfg.AccessTTL,
+		refreshTTL:          cfg.RefreshTTL,
+		passwordResetTTL:    cfg.PasswordResetTokenTTL,
 	}
+}
+
+// PasswordResetTTL exposes the configured password-reset token lifetime.
+func (ts *TokenService) PasswordResetTTL() time.Duration {
+	return ts.passwordResetTTL
 }
 
 // RefreshTTL exposes the configured refresh-token lifetime, e.g. for
@@ -107,6 +118,29 @@ func (ts *TokenService) GenerateRefreshToken() (raw string, hash string, err err
 // looking up an incoming cookie value.
 func (ts *TokenService) HashRefreshToken(raw string) string {
 	mac := hmac.New(sha256.New, ts.refreshPepper)
+	mac.Write([]byte(raw))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// GeneratePasswordResetToken creates a new opaque password-reset token:
+// raw is the random value embedded in the emailed reset link (never
+// stored anywhere), hash is what gets persisted. Same shape as
+// GenerateRefreshToken, but hashed with its own pepper (passwordResetPepper,
+// not refreshPepper) so the two token families can't be confused or
+// cross-validated against each other's hashes.
+func (ts *TokenService) GeneratePasswordResetToken() (raw string, hash string, err error) {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", "", fmt.Errorf("generate password reset token: %w", err)
+	}
+	raw = base64.RawURLEncoding.EncodeToString(buf)
+	return raw, ts.HashPasswordResetToken(raw), nil
+}
+
+// HashPasswordResetToken computes the HMAC-SHA256 hash (hex-encoded) of a
+// raw password-reset token value.
+func (ts *TokenService) HashPasswordResetToken(raw string) string {
+	mac := hmac.New(sha256.New, ts.passwordResetPepper)
 	mac.Write([]byte(raw))
 	return hex.EncodeToString(mac.Sum(nil))
 }

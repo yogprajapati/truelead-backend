@@ -14,9 +14,9 @@ func TestStripJSONFences(t *testing.T) {
 		"```json\n{\"a\":1}":      "{\"a\":1}", // missing closing fence
 	}
 	for input, want := range cases {
-		got := stripJSONFences(input)
+		got := StripJSONFences(input)
 		if got != want {
-			t.Errorf("stripJSONFences(%q) = %q, want %q", input, got, want)
+			t.Errorf("StripJSONFences(%q) = %q, want %q", input, got, want)
 		}
 	}
 }

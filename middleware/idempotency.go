@@ -7,7 +7,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/redis/go-redis/v9"
 
-	"github.com/yogprajapati/sales-agentic/response"
+	"github.com/yogprajapati/truelead-backend/response"
 )
 
 // idempotencyKeyTTL bounds how long a key is remembered. 24h comfortably

@@ -9,7 +9,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 
-	"github.com/yogprajapati/sales-agentic/models"
+	"github.com/yogprajapati/truelead-backend/models"
 )
 
 // LeadListFilters controls the cross-batch lead listing (see
@@ -39,6 +39,11 @@ type LeadListItem struct {
 	ReviewStatus string        `bson:"review_status" json:"review_status,omitempty"`
 	Stage        string        `bson:"stage" json:"stage,omitempty"`
 	RunStatus    string        `bson:"run_status" json:"run_status,omitempty"`
+	// ManualRetryCount lets the UI disable the Retry button once
+	// models.MaxManualLeadRetries is reached, instead of only finding out
+	// after a 429. omitempty is fine here (unlike models.Lead's own
+	// field): this is a read projection, never filtered on.
+	ManualRetryCount int `bson:"manual_retry_count" json:"manual_retry_count,omitempty"`
 }
 
 // LeadListResult is ListLeadsForUser's return shape: the requested page of
@@ -135,6 +140,7 @@ func (r *MongoRepo) ListLeadsForUser(ctx context.Context, userID bson.ObjectID, 
 		{Key: "review_status", Value: "$report.review_status"},
 		{Key: "stage", Value: "$run.stage"},
 		{Key: "run_status", Value: "$run.status"},
+		{Key: "manual_retry_count", Value: 1},
 	}}})
 
 	sortField, sortDir := f.SortField, f.SortDir

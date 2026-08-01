@@ -26,9 +26,10 @@ import (
 // AddFanOut, two concurrent tool-calling agents sharing one session can
 // race on that scan: a sibling's event gets picked as the pivot, cutting
 // off this agent's own tool_calls message while its tool response
-// survives — which Azure/OpenAI then rejects. A private session per
-// branch removes the shared event list the race depends on, while both
-// agents still run as real concurrent goroutines.
+// survives — which the underlying model API then rejects as a malformed
+// function-call/response pair. A private session per branch removes the
+// shared event list the race depends on, while both agents still run as
+// real concurrent goroutines.
 type parallelSubAgent struct {
 	mergeKey  string // key NewMergeNode reads this agent's output from
 	outputKey string // session state key this agent's OutputKey writes to

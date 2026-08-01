@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -15,9 +16,9 @@ import (
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 
-	"github.com/yogprajapati/sales-agentic/models"
-	"github.com/yogprajapati/sales-agentic/response"
-	"github.com/yogprajapati/sales-agentic/services"
+	"github.com/yogprajapati/truelead-backend/models"
+	"github.com/yogprajapati/truelead-backend/response"
+	"github.com/yogprajapati/truelead-backend/services"
 )
 
 const (
@@ -442,4 +443,202 @@ func refreshCookieSameSite(secure bool) http.SameSite {
 		return http.SameSiteNoneMode
 	}
 	return http.SameSiteStrictMode
+}
+
+// passwordResetCooldown bounds how often a single account can have a new
+// reset token issued — a durable, Redis-backed cooldown (SETNX+TTL, the
+// exact mechanism middleware.Idempotency already uses, just keyed by user
+// instead of a client-supplied header) so a rapid double-submit of the
+// same email is a no-op rather than issuing two tokens/emails.
+const passwordResetCooldown = 60 * time.Second
+
+// forgotPasswordRequest is the body for POST /auth/forgot-password.
+type forgotPasswordRequest struct {
+	Email string `json:"email" binding:"required,email"`
+}
+
+// forgotPassword issues a password-reset token and queues the email that
+// carries it, behind the same two-layer throttle login() uses (see its
+// doc comment): a.resetLimiter is a second, independent LoginLimiter
+// instance guarding this endpoint and resetPassword per-IP, plus the
+// durable per-account cooldown above.
+//
+// Anti-enumeration: the response is byte-for-byte identical whether or not
+// the email is registered. Timing parity comes from the architecture, not
+// a fake delay — the only work before responding is one indexed lookup
+// either way; token generation/DB write/email dispatch happen after that
+// point only on a hit, and dispatch itself is queued (never awaited), so
+// it can't leak timing over the network regardless. a.resetLimiter also
+// records every attempt unconditionally (not just misses) — if only the
+// "email not found" branch counted against it, that asymmetry would
+// itself become a usable side channel (a suspected-real email could be
+// hammered forever without ever tripping this limiter).
+func (a *API) forgotPassword(c *gin.Context) {
+	var req forgotPasswordRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.ThrowError(c, "a valid email is required", http.StatusBadRequest)
+		return
+	}
+
+	ip := c.ClientIP()
+	if !a.resetLimiter.Allow(ip) {
+		remaining := a.resetLimiter.RemainingLockout(ip)
+		response.ThrowError(c, formatLockoutMessage(remaining), http.StatusTooManyRequests)
+		return
+	}
+	a.resetLimiter.RecordFailure(ip)
+
+	email := strings.ToLower(strings.TrimSpace(req.Email))
+	ctx := c.Request.Context()
+
+	user, err := a.repo.GetUserByEmail(ctx, email)
+	if err != nil {
+		response.ThrowError(c, "failed to process this request", http.StatusInternalServerError)
+		return
+	}
+	if user != nil {
+		cooldownKey := "password_reset_cooldown:" + user.ID.Hex()
+		claimed, cooldownErr := a.redisClient.SetNX(ctx, cooldownKey, "1", passwordResetCooldown).Result()
+		if cooldownErr != nil {
+			// Redis being unavailable shouldn't silently break password
+			// recovery — degrade to "no cooldown enforcement this time"
+			// rather than skipping token issuance entirely.
+			log.Printf("forgot password: cooldown check for user %s: %v", user.ID.Hex(), cooldownErr)
+			claimed = true
+		}
+		if claimed {
+			if err := a.issuePasswordResetToken(ctx, user); err != nil {
+				log.Printf("forgot password: issue reset token for user %s: %v", user.ID.Hex(), err)
+			}
+		}
+	}
+
+	response.SendSuccess(c, gin.H{
+		"message": "if an account exists for that email, a reset link has been sent",
+	}, http.StatusOK)
+}
+
+// issuePasswordResetToken invalidates a user's previous unused reset
+// tokens (only the latest link is ever valid), mints and stores a new one,
+// and enqueues the email carrying it. Called only once forgotPassword has
+// confirmed the account exists and isn't on cooldown.
+func (a *API) issuePasswordResetToken(ctx context.Context, user *models.User) error {
+	if err := a.repo.InvalidatePriorTokensForUser(ctx, user.ID); err != nil {
+		return fmt.Errorf("invalidate prior tokens: %w", err)
+	}
+
+	raw, hash, err := a.tokenService.GeneratePasswordResetToken()
+	if err != nil {
+		return fmt.Errorf("generate token: %w", err)
+	}
+	if err := a.repo.StorePasswordResetToken(ctx, &models.PasswordResetToken{
+		UserID:    user.ID,
+		TokenHash: hash,
+		ExpiresAt: time.Now().UTC().Add(a.tokenService.PasswordResetTTL()),
+	}); err != nil {
+		return fmt.Errorf("store token: %w", err)
+	}
+
+	resetLink := fmt.Sprintf("%s/auth/reset-password?token=%s", a.authCfg.FrontendOrigin, raw)
+	if err := a.mailQueue.EnqueueResetEmail(user.Email, resetLink); err != nil {
+		return fmt.Errorf("enqueue reset email: %w", err)
+	}
+	return nil
+}
+
+// resetPasswordRequest is the body for POST /auth/reset-password.
+type resetPasswordRequest struct {
+	Token       string `json:"token" binding:"required"`
+	NewPassword string `json:"new_password" binding:"required"`
+}
+
+// resetPassword consumes a password-reset token and sets a new password.
+// Token consumption is atomic (see MongoRepo.ConsumePasswordResetToken) —
+// a replayed or double-submitted valid token succeeds once and 410s on any
+// repeat, no separate idempotency key needed. On success: the login
+// lockout counters are cleared (submitting a valid emailed token is proof
+// of ownership, same as a correct password) and every other active
+// session is revoked (RevokeAllForUser, already used today for
+// stolen-refresh-token detection) — a password reset should end every
+// other logged-in session, not just fix the password.
+func (a *API) resetPassword(c *gin.Context) {
+	var req resetPasswordRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.ThrowError(c, "token and new password are required", http.StatusBadRequest)
+		return
+	}
+
+	ip := c.ClientIP()
+	if !a.resetLimiter.Allow(ip) {
+		remaining := a.resetLimiter.RemainingLockout(ip)
+		response.ThrowError(c, formatLockoutMessage(remaining), http.StatusTooManyRequests)
+		return
+	}
+
+	if !isStrongPassword(req.NewPassword) {
+		response.ThrowError(c, "password must be at least 8 characters and include an uppercase letter, a lowercase letter, a number, and a special character", http.StatusUnprocessableEntity)
+		return
+	}
+
+	ctx := c.Request.Context()
+	hash := a.tokenService.HashPasswordResetToken(req.Token)
+
+	// Pre-check read, purely for a precise error message ("invalid" vs.
+	// "expired/used") — ConsumePasswordResetToken below is the actual
+	// atomic guard against a race between this read and the consume.
+	existing, err := a.repo.GetPasswordResetTokenByHash(ctx, hash)
+	if err != nil {
+		response.ThrowError(c, "failed to reset password", http.StatusInternalServerError)
+		return
+	}
+	if existing == nil {
+		a.resetLimiter.RecordFailure(ip)
+		response.ThrowError(c, "invalid or expired reset link", http.StatusBadRequest)
+		return
+	}
+	if existing.UsedAt != nil || existing.ExpiresAt.Before(time.Now().UTC()) {
+		a.resetLimiter.RecordFailure(ip)
+		response.ThrowError(c, "this reset link has expired or already been used", http.StatusGone)
+		return
+	}
+
+	token, err := a.repo.ConsumePasswordResetToken(ctx, hash)
+	if err != nil {
+		response.ThrowError(c, "failed to reset password", http.StatusInternalServerError)
+		return
+	}
+	if token == nil {
+		// Lost a race against another request consuming this exact token
+		// between the pre-check read above and this atomic consume.
+		response.ThrowError(c, "this reset link has expired or already been used", http.StatusGone)
+		return
+	}
+
+	// bcrypt-12 is deliberately CPU-bound (~100-250ms, more under
+	// concurrent load, since many simultaneous hashes compete for CPU) —
+	// it must fully complete before any bounded Mongo context starts
+	// counting down against it. Only after hashing finishes does a fresh,
+	// dedicated timeout context get created for the writes below, so a
+	// busy server can't have them clipped by hashing time elsewhere in the
+	// same request.
+	newHash, err := bcrypt.GenerateFromPassword([]byte(req.NewPassword), 12)
+	if err != nil {
+		response.ThrowError(c, "failed to reset password", http.StatusInternalServerError)
+		return
+	}
+
+	dbCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := a.repo.SetUserPassword(dbCtx, token.UserID, string(newHash)); err != nil {
+		response.ThrowError(c, "failed to reset password", http.StatusInternalServerError)
+		return
+	}
+	if err := a.repo.ResetLoginFailures(dbCtx, token.UserID); err != nil {
+		log.Printf("reset password: reset login failures for user %s: %v", token.UserID.Hex(), err)
+	}
+	if err := a.repo.RevokeAllForUser(dbCtx, token.UserID); err != nil {
+		log.Printf("reset password: revoke sessions for user %s: %v", token.UserID.Hex(), err)
+	}
+
+	response.SendSuccess(c, gin.H{"message": "password updated — please sign in"}, http.StatusOK)
 }

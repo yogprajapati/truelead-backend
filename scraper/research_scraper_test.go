@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yogprajapati/sales-agentic/config"
+	"github.com/yogprajapati/truelead-backend/config"
 )
 
 func TestNormalizeWebsiteURL(t *testing.T) {

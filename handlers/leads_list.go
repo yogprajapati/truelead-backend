@@ -8,9 +8,9 @@ import (
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 
-	"github.com/yogprajapati/sales-agentic/models"
-	"github.com/yogprajapati/sales-agentic/response"
-	"github.com/yogprajapati/sales-agentic/services"
+	"github.com/yogprajapati/truelead-backend/models"
+	"github.com/yogprajapati/truelead-backend/response"
+	"github.com/yogprajapati/truelead-backend/services"
 )
 
 // sortFieldAllowList maps a client-facing sort key to the literal Mongo

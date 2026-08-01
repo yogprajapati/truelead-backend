@@ -12,8 +12,8 @@ import (
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 
-	"github.com/yogprajapati/sales-agentic/models"
-	"github.com/yogprajapati/sales-agentic/services"
+	"github.com/yogprajapati/truelead-backend/models"
+	"github.com/yogprajapati/truelead-backend/services"
 )
 
 // TaskTypeEnrichLead is the Asynq task type name for one lead's
@@ -46,6 +46,12 @@ type enrichLeadPayload struct {
 	Lead           models.Lead   `json:"lead"`
 	UserID         bson.ObjectID `json:"user_id"`
 	CompanyProfile string        `json:"company_profile"`
+	// IsManualRetry marks a task enqueued by POST /leads/:id/retry rather
+	// than the original batch upload. This lead's outcome was already
+	// counted against its batch's CompletedCount/SucceededCount the first
+	// time it ran out of attempts — processEnrichLead skips that counting
+	// for a manual retry so it isn't double-counted (see IncrementBatchProgress).
+	IsManualRetry bool `json:"is_manual_retry,omitempty"`
 }
 
 // EnrichmentQueue wraps Asynq's client (producer) and server (consumer),
@@ -59,6 +65,12 @@ type EnrichmentQueue struct {
 	repo    *services.MongoRepo
 	service *EnrichmentService
 	broker  *EventBroker
+	// extraHandlers holds task-type registrations from other producers
+	// (e.g. MailQueue) that want to run on this queue's already-started
+	// Redis-backed Asynq server instead of standing up their own worker
+	// pool for one lightweight task type. Populated via RegisterHandler,
+	// applied once in Start.
+	extraHandlers map[string]func(context.Context, *asynq.Task) error
 }
 
 // NewEnrichmentQueue builds the queue around an existing Redis client and
@@ -72,16 +84,25 @@ func NewEnrichmentQueue(rdb *redis.Client, repo *services.MongoRepo, service *En
 		maxConcurrent = 5
 	}
 	q := &EnrichmentQueue{
-		client:  asynq.NewClientFromRedisClient(rdb),
-		repo:    repo,
-		service: service,
-		broker:  broker,
+		client:        asynq.NewClientFromRedisClient(rdb),
+		repo:          repo,
+		service:       service,
+		broker:        broker,
+		extraHandlers: make(map[string]func(context.Context, *asynq.Task) error),
 	}
 	q.server = asynq.NewServerFromRedisClient(rdb, asynq.Config{
 		Concurrency:  maxConcurrent,
 		ErrorHandler: asynq.ErrorHandlerFunc(q.handleTaskError),
 	})
 	return q
+}
+
+// RegisterHandler adds another task type's handler to this queue's Asynq
+// server — must be called before Start. Lets an unrelated producer (e.g.
+// MailQueue) piggyback on the one Redis-backed worker pool this process
+// already runs, instead of every feature standing up its own.
+func (q *EnrichmentQueue) RegisterHandler(taskType string, fn func(context.Context, *asynq.Task) error) {
+	q.extraHandlers[taskType] = fn
 }
 
 // Start begins processing enqueued tasks in the background (Asynq's
@@ -91,6 +112,9 @@ func NewEnrichmentQueue(rdb *redis.Client, repo *services.MongoRepo, service *En
 func (q *EnrichmentQueue) Start() error {
 	mux := asynq.NewServeMux()
 	mux.HandleFunc(TaskTypeEnrichLead, q.processEnrichLead)
+	for taskType, fn := range q.extraHandlers {
+		mux.HandleFunc(taskType, fn)
+	}
 	if err := q.server.Start(mux); err != nil {
 		return fmt.Errorf("start enrichment queue server: %w", err)
 	}
@@ -123,6 +147,23 @@ func (q *EnrichmentQueue) EnqueueBatch(leads []models.Lead, userID bson.ObjectID
 	return nil
 }
 
+// EnqueueRetry enqueues a single lead task for a user-initiated retry (see
+// handlers/enrichment.go's retryLead), flagged so processEnrichLead skips
+// re-counting it against its batch's progress — the caller
+// (services.MongoRepo.RetryLead) has already atomically verified the lead
+// was failed and under its manual retry cap before this is called.
+func (q *EnrichmentQueue) EnqueueRetry(lead models.Lead, userID bson.ObjectID, companyProfile string) error {
+	payload, err := json.Marshal(enrichLeadPayload{Lead: lead, UserID: userID, CompanyProfile: companyProfile, IsManualRetry: true})
+	if err != nil {
+		return fmt.Errorf("marshal retry task payload for lead %s: %w", lead.ID.Hex(), err)
+	}
+	task := asynq.NewTask(TaskTypeEnrichLead, payload)
+	if _, err := q.client.Enqueue(task, asynq.MaxRetry(enrichLeadMaxRetry), asynq.Timeout(enrichLeadTimeout)); err != nil {
+		return fmt.Errorf("enqueue retry for lead %s: %w", lead.ID.Hex(), err)
+	}
+	return nil
+}
+
 // processEnrichLead is the Asynq handler invoked once per lead task
 // attempt — including retries, since Asynq re-invokes the same handler on
 // each retry rather than a separate callback. It runs the lead through
@@ -141,15 +182,18 @@ func (q *EnrichmentQueue) processEnrichLead(ctx context.Context, task *asynq.Tas
 
 	runErr := q.service.runOne(ctx, payload.Lead, payload.CompanyProfile)
 
-	// A failed attempt only counts against the batch once Asynq has no
-	// more retries left for it — otherwise a batch would be finalized
-	// (possibly as Failed) while a lead that's about to succeed on retry
-	// is still in flight, undercounting CompletedCount is safe (it just
-	// delays finalization), but over-counting it early is not.
+	// A failed attempt only counts against the batch — and only marks the
+	// lead itself failed — once Asynq has no more retries left for it.
+	// Otherwise a batch would be finalized (possibly as Failed), and the
+	// lead shown as "Failed" in the UI, while it's actually still in
+	// flight and about to succeed on retry. Undercounting is safe (it
+	// just delays finalization); over-counting/marking early is not.
 	if runErr != nil {
 		retried, _ := asynq.GetRetryCount(ctx)
 		maxRetry, _ := asynq.GetMaxRetry(ctx)
-		if retried < maxRetry {
+		final := retried >= maxRetry
+		q.service.RecordFailedAttempt(ctx, payload.Lead, retried, runErr, final)
+		if !final {
 			return runErr
 		}
 	}
@@ -162,6 +206,14 @@ func (q *EnrichmentQueue) processEnrichLead(ctx context.Context, task *asynq.Tas
 		Type: EventTypeLeadComplete, BatchID: payload.Lead.BatchID.Hex(),
 		LeadID: payload.Lead.ID.Hex(), Status: leadStatus,
 	})
+
+	// A manual retry's lead already counted against its batch's
+	// CompletedCount/SucceededCount the first time it exhausted its
+	// attempts — re-running IncrementBatchProgress here would double-count
+	// it and could push CompletedCount past TotalLeads.
+	if payload.IsManualRetry {
+		return runErr
+	}
 
 	batch, progressErr := q.repo.IncrementBatchProgress(ctx, payload.Lead.BatchID, runErr == nil)
 	if progressErr != nil {
@@ -182,11 +234,14 @@ func (q *EnrichmentQueue) processEnrichLead(ctx context.Context, task *asynq.Tas
 	return runErr
 }
 
-// handleTaskError runs after every failed attempt (not just the last
-// one) — see asynq.ErrorHandler's doc comment. It only records a
-// dead-letter entry once the task's retry budget is actually exhausted
-// (retried >= maxRetry), matching Asynq's own documented idiom for
-// detecting "this was the final attempt".
+// handleTaskError runs after every failed attempt of every task type on
+// this server (not just the last one, and not just enrich:lead — see
+// asynq.ErrorHandler's doc comment) — it only takes action once a task's
+// retry budget is actually exhausted (retried >= maxRetry), matching
+// Asynq's own documented idiom for detecting "this was the final attempt".
+// Dispatches by task.Type() since different task types have different
+// final-failure handling (enrich:lead gets a dead-letter record; other
+// registered types, e.g. MailQueue's, get their own — see the default case).
 func (q *EnrichmentQueue) handleTaskError(ctx context.Context, task *asynq.Task, err error) {
 	retried, _ := asynq.GetRetryCount(ctx)
 	maxRetry, _ := asynq.GetMaxRetry(ctx)
@@ -194,22 +249,29 @@ func (q *EnrichmentQueue) handleTaskError(ctx context.Context, task *asynq.Task,
 		return
 	}
 
-	var payload enrichLeadPayload
-	if unmarshalErr := json.Unmarshal(task.Payload(), &payload); unmarshalErr != nil {
-		log.Printf("dlq: failed to unmarshal exhausted task payload: %v", unmarshalErr)
-		return
-	}
+	switch task.Type() {
+	case TaskTypeEnrichLead:
+		var payload enrichLeadPayload
+		if unmarshalErr := json.Unmarshal(task.Payload(), &payload); unmarshalErr != nil {
+			log.Printf("dlq: failed to unmarshal exhausted task payload: %v", unmarshalErr)
+			return
+		}
 
-	dlq := &models.DeadLetterLead{
-		LeadID:        payload.Lead.ID,
-		BatchID:       payload.Lead.BatchID,
-		UserID:        payload.UserID,
-		CompanyName:   payload.Lead.CompanyName,
-		FailureReason: err.Error(),
-		AttemptCount:  retried + 1,
-		LastAttemptAt: time.Now().UTC(),
-	}
-	if insertErr := q.repo.InsertDeadLetterLead(ctx, dlq); insertErr != nil {
-		log.Printf("dlq: failed to record dead-lettered lead %s: %v", payload.Lead.ID.Hex(), insertErr)
+		dlq := &models.DeadLetterLead{
+			LeadID:        payload.Lead.ID,
+			BatchID:       payload.Lead.BatchID,
+			UserID:        payload.UserID,
+			CompanyName:   payload.Lead.CompanyName,
+			FailureReason: err.Error(),
+			AttemptCount:  retried + 1,
+			LastAttemptAt: time.Now().UTC(),
+		}
+		if insertErr := q.repo.InsertDeadLetterLead(ctx, dlq); insertErr != nil {
+			log.Printf("dlq: failed to record dead-lettered lead %s: %v", payload.Lead.ID.Hex(), insertErr)
+		}
+	case TaskTypeSendPasswordResetEmail:
+		logFinalMailFailure(task.Type(), err)
+	default:
+		log.Printf("exhausted retries for unrecognized task type %q: %v", task.Type(), err)
 	}
 }

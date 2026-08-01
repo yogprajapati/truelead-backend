@@ -13,9 +13,9 @@ import (
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 
-	"github.com/yogprajapati/sales-agentic/models"
-	"github.com/yogprajapati/sales-agentic/services"
-	"github.com/yogprajapati/sales-agentic/tools"
+	"github.com/yogprajapati/truelead-backend/models"
+	"github.com/yogprajapati/truelead-backend/services"
+	"github.com/yogprajapati/truelead-backend/tools"
 )
 
 // Session state keys, matching each agent's OutputKey in agents.go. Nodes
@@ -267,7 +267,7 @@ type researchExtraction struct {
 // from it, rather than failing the whole run — research is best-effort.
 func parseResearchJSON(text string) researchExtraction {
 	var ext researchExtraction
-	if err := json.Unmarshal([]byte(strings.TrimSpace(text)), &ext); err != nil {
+	if err := json.Unmarshal([]byte(tools.StripJSONFences(text)), &ext); err != nil {
 		return researchExtraction{Summary: text, SourceURLs: urlPattern.FindAllString(text, -1)}
 	}
 	if ext.Summary == "" {
@@ -285,7 +285,7 @@ func parseResearchJSON(text string) researchExtraction {
 // callers fall back to the raw text for Summary/display.
 func parseFinancialJSON(text string) tools.GSTLookupResult {
 	var result tools.GSTLookupResult
-	_ = json.Unmarshal([]byte(strings.TrimSpace(text)), &result)
+	_ = json.Unmarshal([]byte(tools.StripJSONFences(text)), &result)
 	return result
 }
 

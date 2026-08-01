@@ -5,7 +5,8 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/yogprajapati/sales-agentic/models"
+	"github.com/yogprajapati/truelead-backend/models"
+	"github.com/yogprajapati/truelead-backend/tools"
 )
 
 // validBusinessModels guards against the verification agent replying with
@@ -28,7 +29,7 @@ var validBusinessModels = map[string]bool{
 // them in afterward.
 func validateLookupPayload(raw []byte) (*models.FirmographicLookupDoc, error) {
 	var doc models.FirmographicLookupDoc
-	if err := json.Unmarshal(raw, &doc); err != nil {
+	if err := json.Unmarshal([]byte(tools.StripJSONFences(string(raw))), &doc); err != nil {
 		return nil, fmt.Errorf("parse lookup payload: %w", err)
 	}
 

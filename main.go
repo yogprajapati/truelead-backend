@@ -14,16 +14,17 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/tool"
 
-	"github.com/yogprajapati/sales-agentic/config"
-	"github.com/yogprajapati/sales-agentic/handlers"
-	"github.com/yogprajapati/sales-agentic/llm"
-	"github.com/yogprajapati/sales-agentic/middleware"
-	"github.com/yogprajapati/sales-agentic/scraper"
-	"github.com/yogprajapati/sales-agentic/services"
-	"github.com/yogprajapati/sales-agentic/tools"
-	"github.com/yogprajapati/sales-agentic/workflow"
+	"github.com/yogprajapati/truelead-backend/config"
+	"github.com/yogprajapati/truelead-backend/handlers"
+	"github.com/yogprajapati/truelead-backend/llm"
+	"github.com/yogprajapati/truelead-backend/middleware"
+	"github.com/yogprajapati/truelead-backend/scraper"
+	"github.com/yogprajapati/truelead-backend/services"
+	"github.com/yogprajapati/truelead-backend/tools"
+	"github.com/yogprajapati/truelead-backend/workflow"
 )
 
 func main() {
@@ -53,17 +54,20 @@ func main() {
 		log.Fatalf("redis: %v", err)
 	}
 
-	// Constructed here to validate Azure OpenAI configuration/connectivity
-	// at startup, consistent with the fail-fast Mongo check above.
-	miniModel, err := llm.NewAzureModel(cfg.Azure, cfg.Azure.DeploymentMini)
+	// Constructed here to validate Gemini API configuration/connectivity at
+	// startup, consistent with the fail-fast Mongo check above. RPM values
+	// reflect the Gemini free tier's per-model requests-per-minute cap as of
+	// this writing — reconfirm at https://aistudio.google.com/rate-limit if
+	// agents start seeing repeated 429s despite the built-in retry/backoff.
+	flashLiteModel, err := llm.NewGeminiModel(ctx, cfg.Gemini, cfg.Gemini.ModelFlashLite, 15)
 	if err != nil {
-		log.Fatalf("azure model (mini): %v", err)
+		log.Fatalf("gemini model (flash-lite): %v", err)
 	}
-	gpt4oModel, err := llm.NewAzureModel(cfg.Azure, cfg.Azure.DeploymentGPT4o)
+	flashModel, err := llm.NewGeminiModel(ctx, cfg.Gemini, cfg.Gemini.ModelFlash, 10)
 	if err != nil {
-		log.Fatalf("azure model (gpt-4o): %v", err)
+		log.Fatalf("gemini model (flash): %v", err)
 	}
-	log.Printf("azure models ready: mini=%s gpt4o=%s", miniModel.Name(), gpt4oModel.Name())
+	log.Printf("gemini models ready: flash-lite=%s flash=%s", flashLiteModel.Name(), flashModel.Name())
 
 	searchTool, err := tools.NewSearchTool(cfg.SerpApi, repo)
 	if err != nil {
@@ -74,7 +78,7 @@ func main() {
 		log.Fatalf("search adk tool: %v", err)
 	}
 
-	graphAgent, err := buildEnrichmentGraph(cfg, repo, searchTool, searchADKTool, miniModel, gpt4oModel)
+	graphAgent, err := buildEnrichmentGraph(cfg, repo, searchTool, searchADKTool, flashLiteModel, flashModel)
 	if err != nil {
 		log.Fatalf("enrichment graph: %v", err)
 	}
@@ -87,18 +91,26 @@ func main() {
 
 	eventBroker := workflow.NewEventBroker()
 	enrichmentQueue := workflow.NewEnrichmentQueue(redisClient, repo, enrichmentService, eventBroker, cfg.MaxConcurrentEnrichments)
+
+	// MailQueue reuses enrichmentQueue's Redis-backed Asynq server for its
+	// worker pool (RegisterHandler must run before Start) rather than
+	// standing up a second one for this one lightweight task type — see
+	// workflow/mail_queue.go's doc comment.
+	mailQueue := workflow.NewMailQueue(redisClient, services.NewSMTPMailer(cfg.SMTP))
+	enrichmentQueue.RegisterHandler(workflow.TaskTypeSendPasswordResetEmail, mailQueue.ProcessSendResetEmail)
+
 	if err := enrichmentQueue.Start(); err != nil {
 		log.Fatalf("enrichment queue: %v", err)
 	}
 
-	companyLookup, err := workflow.NewCompanyLookupService(repo, searchTool, searchADKTool, miniModel, gpt4oModel)
+	companyLookup, err := workflow.NewCompanyLookupService(repo, searchTool, searchADKTool, flashLiteModel, flashModel)
 	if err != nil {
 		log.Fatalf("company lookup service: %v", err)
 	}
 
 	tokenService := services.NewTokenService(cfg.Auth)
 
-	api := handlers.NewAPI(repo, enrichmentQueue, eventBroker, companyLookup, cfg.Files.UploadsDir, cfg.Files.MaxUploadSizeMB, tokenService, cfg.Auth, redisClient)
+	api := handlers.NewAPI(repo, enrichmentQueue, eventBroker, companyLookup, mailQueue, cfg.Files.UploadsDir, cfg.Files.MaxUploadSizeMB, tokenService, cfg.Auth, redisClient)
 	router := gin.Default()
 	// Without this, Gin trusts X-Forwarded-For/X-Real-IP from any peer,
 	// letting a client spoof its own c.ClientIP() — which the login
@@ -150,33 +162,33 @@ func main() {
 
 // buildEnrichmentGraph wires the GST/scrape tools, the four agents, and the
 // enrichment graph together. It fails fast at startup, same as Mongo and the
-// Azure models above. searchTool/searchADKTool are built once in main and
+// Gemini models above. searchTool/searchADKTool are built once in main and
 // shared with the CompanyLookupService, rather than each constructing its
 // own SerpApi client.
-func buildEnrichmentGraph(cfg *config.Config, repo *services.MongoRepo, searchTool *tools.SearchTool, searchADKTool tool.Tool, miniModel, gpt4oModel *llm.AzureModel) (agent.Agent, error) {
+func buildEnrichmentGraph(cfg *config.Config, repo *services.MongoRepo, searchTool *tools.SearchTool, searchADKTool tool.Tool, flashLiteModel, flashModel model.LLM) (agent.Agent, error) {
 	scrapeADKTool, err := scraper.NewScraper(cfg.Scraper).Tool()
 	if err != nil {
 		return nil, fmt.Errorf("scrape adk tool: %w", err)
 	}
 
-	gstADKTool, err := tools.NewGSTTool(searchTool, miniModel).Tool()
+	gstADKTool, err := tools.NewGSTTool(searchTool, flashLiteModel).Tool()
 	if err != nil {
 		return nil, fmt.Errorf("gst adk tool: %w", err)
 	}
 
-	researchAgent, err := workflow.NewResearchAgent(miniModel, searchADKTool, scrapeADKTool)
+	researchAgent, err := workflow.NewResearchAgent(flashLiteModel, searchADKTool, scrapeADKTool)
 	if err != nil {
 		return nil, fmt.Errorf("research agent: %w", err)
 	}
-	financialAgent, err := workflow.NewFinancialAgent(miniModel, gstADKTool)
+	financialAgent, err := workflow.NewFinancialAgent(flashLiteModel, gstADKTool)
 	if err != nil {
 		return nil, fmt.Errorf("financial agent: %w", err)
 	}
-	reportAgent, err := workflow.NewReportAgent(gpt4oModel)
+	reportAgent, err := workflow.NewReportAgent(flashModel)
 	if err != nil {
 		return nil, fmt.Errorf("report agent: %w", err)
 	}
-	recommendationAgent, err := workflow.NewRecommendationAgent(gpt4oModel)
+	recommendationAgent, err := workflow.NewRecommendationAgent(flashModel)
 	if err != nil {
 		return nil, fmt.Errorf("recommendation agent: %w", err)
 	}

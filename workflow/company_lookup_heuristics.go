@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/yogprajapati/sales-agentic/tools"
+	"github.com/yogprajapati/truelead-backend/tools"
 )
 
 // lookupHeuristics is simple, deterministic best-guess extraction over raw

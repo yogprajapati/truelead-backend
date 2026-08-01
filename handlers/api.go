@@ -4,6 +4,7 @@ package handlers
 import (
 	"fmt"
 	"io"
+	"log"
 	"mime/multipart"
 	"net/http"
 	"os"
@@ -15,12 +16,12 @@ import (
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 
-	"github.com/yogprajapati/sales-agentic/config"
-	"github.com/yogprajapati/sales-agentic/middleware"
-	"github.com/yogprajapati/sales-agentic/models"
-	"github.com/yogprajapati/sales-agentic/response"
-	"github.com/yogprajapati/sales-agentic/services"
-	"github.com/yogprajapati/sales-agentic/workflow"
+	"github.com/yogprajapati/truelead-backend/config"
+	"github.com/yogprajapati/truelead-backend/middleware"
+	"github.com/yogprajapati/truelead-backend/models"
+	"github.com/yogprajapati/truelead-backend/response"
+	"github.com/yogprajapati/truelead-backend/services"
+	"github.com/yogprajapati/truelead-backend/workflow"
 )
 
 // API holds the dependencies HTTP handlers need.
@@ -39,21 +40,28 @@ type API struct {
 	// services.RecordLoginFailure), not here. See middleware.LoginLimiter
 	// and handlers/auth.go's login() for the full two-layer rationale.
 	ipLoginLimiter *middleware.LoginLimiter
+	// resetLimiter is the per-IP throttle shared by forgotPassword and
+	// resetPassword — a separate LoginLimiter instance from ipLoginLimiter,
+	// since login and password-reset abuse shouldn't share one budget.
+	resetLimiter *middleware.LoginLimiter
+	mailQueue    *workflow.MailQueue
 }
 
 // NewAPI builds an API. repo must be a live, connected MongoRepo.
-func NewAPI(repo *services.MongoRepo, enrichmentQueue *workflow.EnrichmentQueue, eventBroker *workflow.EventBroker, companyLookup *workflow.CompanyLookupService, uploadsDir string, maxUploadSizeMB int64, tokenService *services.TokenService, authCfg config.Auth, redisClient *redis.Client) *API {
+func NewAPI(repo *services.MongoRepo, enrichmentQueue *workflow.EnrichmentQueue, eventBroker *workflow.EventBroker, companyLookup *workflow.CompanyLookupService, mailQueue *workflow.MailQueue, uploadsDir string, maxUploadSizeMB int64, tokenService *services.TokenService, authCfg config.Auth, redisClient *redis.Client) *API {
 	return &API{
 		repo:            repo,
 		enrichmentQueue: enrichmentQueue,
 		eventBroker:     eventBroker,
 		companyLookup:   companyLookup,
+		mailQueue:       mailQueue,
 		uploadsDir:      uploadsDir,
 		maxUploadSizeMB: maxUploadSizeMB,
 		tokenService:    tokenService,
 		authCfg:         authCfg,
 		redisClient:     redisClient,
 		ipLoginLimiter:  middleware.NewLoginLimiter(20, services.LoginLockoutWindow),
+		resetLimiter:    middleware.NewLoginLimiter(20, services.LoginLockoutWindow),
 	}
 }
 
@@ -68,6 +76,8 @@ func (a *API) RegisterRoutes(r *gin.Engine) {
 	auth.POST("/register", a.register)
 	auth.POST("/login", a.login)
 	auth.POST("/refresh", a.refresh)
+	auth.POST("/forgot-password", a.forgotPassword)
+	auth.POST("/reset-password", a.resetPassword)
 
 	protectedAuth := auth.Group("")
 	protectedAuth.Use(middleware.RequireAuth(a.tokenService))
@@ -98,6 +108,8 @@ func (a *API) RegisterRoutes(r *gin.Engine) {
 	protected.GET("/leads/:id/financial-data", a.leadFinancialData)
 	protected.GET("/leads/:id/report", a.leadReport)
 	protected.POST("/leads/:id/review", a.reviewLead)
+	protected.POST("/leads/:id/retry", a.retryLead)
+	protected.DELETE("/leads/:id", a.deleteLead)
 
 	protected.GET("/companies/lookup", a.lookupCompany)
 	protected.GET("/companies/recent-searches", a.recentSearches)
@@ -108,12 +120,17 @@ func (a *API) health(c *gin.Context) {
 }
 
 // uploadBatch accepts a multipart lead sheet (.xlsx/.xls/.csv) under the
-// "file" field, saves it to disk for audit purposes, streams it into
-// leads in bounded chunks (see services.ParseUploadedFileStreaming — the
-// whole file is never held in memory at once), and persists the batch +
-// leads to MongoDB. Guarded by middleware.Idempotency upstream, so a
-// retried request with the same X-Idempotency-Key never reaches here
-// twice.
+// "file" field, saves it to disk only long enough to parse it, streams it
+// into leads in bounded chunks (see services.ParseUploadedFileStreaming —
+// the whole file is never held in memory at once), and persists the batch
+// + leads to MongoDB. The on-disk copy is deleted once the whole operation
+// succeeds — nothing in this codebase ever reads it back afterward, so
+// keeping it around forever would only accumulate disk usage and a second
+// copy of lead data (names, contacts, GST numbers) with no upside. It's
+// deliberately left in place if anything fails partway, since at that
+// point it's the only way to inspect exactly what was uploaded. Guarded by
+// middleware.Idempotency upstream, so a retried request with the same
+// X-Idempotency-Key never reaches here twice.
 func (a *API) uploadBatch(c *gin.Context) {
 	userID, err := bson.ObjectIDFromHex(c.GetString("userID"))
 	if err != nil {
@@ -166,6 +183,16 @@ func (a *API) uploadBatch(c *gin.Context) {
 		}
 		return a.repo.InsertLeadsBulk(ctx, chunk)
 	})
+	// Closed explicitly here, not left to the deferred close at function
+	// exit — parsing is fully done at this point, and the later os.Remove
+	// needs the handle already released. On Windows in particular, a file
+	// still open elsewhere in-process can't be deleted at all (unlike
+	// POSIX, where an unlink on an open file just succeeds). The deferred
+	// Close above still fires on every early-return path above this line;
+	// closing an already-closed *os.File here is a harmless no-op error
+	// that's discarded the same way every other deferred Close in this
+	// codebase discards it.
+	_ = parseFile.Close()
 	if err != nil {
 		response.ThrowError(c, err.Error(), http.StatusBadRequest)
 		return
@@ -187,6 +214,15 @@ func (a *API) uploadBatch(c *gin.Context) {
 		status = http.StatusOK
 	}
 
+	// Every step above succeeded — the parsed leads are durably in Mongo,
+	// so the on-disk copy has served its only purpose (letting parsing
+	// happen) and can go. A failure to delete it doesn't get reported to
+	// the caller: the upload itself genuinely succeeded, and a stray file
+	// isn't worth turning that into an error response over.
+	if err := os.Remove(storedPath); err != nil {
+		log.Printf("upload batch %s: remove stored upload %s: %v", batch.ID.Hex(), storedPath, err)
+	}
+
 	response.SendSuccess(c, gin.H{
 		"batch_id":        batch.ID.Hex(),
 		"total_leads":     batch.TotalLeads,
@@ -196,7 +232,9 @@ func (a *API) uploadBatch(c *gin.Context) {
 }
 
 // saveUpload writes the incoming file to uploadsDir under a timestamped
-// name, so the original upload is preserved for audit even after parsing.
+// name — a working copy on disk so services.ParseUploadedFileStreaming can
+// read it via a normal *os.File, not a permanent copy (see uploadBatch,
+// which removes it once parsing and persistence both succeed).
 func (a *API) saveUpload(fileHeader *multipart.FileHeader) (string, error) {
 	src, err := fileHeader.Open()
 	if err != nil {

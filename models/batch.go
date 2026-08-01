@@ -19,7 +19,13 @@ type Batch struct {
 	ID               bson.ObjectID `bson:"_id,omitempty"`
 	UserID           bson.ObjectID `bson:"user_id"`
 	OriginalFilename string        `bson:"original_filename"`
-	StoredPath       string        `bson:"stored_path"`
+	// StoredPath is where the uploaded file was written on disk during
+	// parsing — a historical breadcrumb, not a live path. handlers/api.go's
+	// uploadBatch deletes the file once parsing and persistence succeed, so
+	// this path won't resolve to anything for a successfully processed
+	// batch; it's left pointing at a real, inspectable file only if the
+	// upload failed partway.
+	StoredPath string `bson:"stored_path"`
 	UploadedAt       time.Time     `bson:"uploaded_at"`
 	TotalLeads       int           `bson:"total_leads"`
 	DuplicateCount   int           `bson:"duplicate_count"`

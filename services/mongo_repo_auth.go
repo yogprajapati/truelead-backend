@@ -10,7 +10,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
-	"github.com/yogprajapati/sales-agentic/models"
+	"github.com/yogprajapati/truelead-backend/models"
 )
 
 // LoginMaxAttempts and LoginLockoutWindow configure the per-account login

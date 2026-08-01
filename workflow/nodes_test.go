@@ -8,7 +8,7 @@ import (
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 
-	"github.com/yogprajapati/sales-agentic/tools"
+	"github.com/yogprajapati/truelead-backend/tools"
 )
 
 func TestSplitRecommendationOutput(t *testing.T) {

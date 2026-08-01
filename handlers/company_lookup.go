@@ -1,13 +1,14 @@
 package handlers
 
 import (
+	"log"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 
-	"github.com/yogprajapati/sales-agentic/response"
+	"github.com/yogprajapati/truelead-backend/response"
 )
 
 // lookupCompany handles GET /api/v1/companies/lookup?q=... — the
@@ -31,6 +32,7 @@ func (a *API) lookupCompany(c *gin.Context) {
 
 	doc, err := a.companyLookup.Lookup(c.Request.Context(), query, userID)
 	if err != nil {
+		log.Printf("company lookup for %q: %v", query, err)
 		response.ThrowError(c, "failed to look up this company right now", http.StatusInternalServerError)
 		return
 	}

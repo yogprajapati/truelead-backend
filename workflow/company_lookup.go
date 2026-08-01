@@ -19,9 +19,9 @@ import (
 	wf "google.golang.org/adk/v2/workflow"
 	"google.golang.org/genai"
 
-	"github.com/yogprajapati/sales-agentic/models"
-	"github.com/yogprajapati/sales-agentic/services"
-	"github.com/yogprajapati/sales-agentic/tools"
+	"github.com/yogprajapati/truelead-backend/models"
+	"github.com/yogprajapati/truelead-backend/services"
+	"github.com/yogprajapati/truelead-backend/tools"
 )
 
 // companyLookupSearchTimeout bounds the single broadened SerpApi call this

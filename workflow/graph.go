@@ -7,7 +7,7 @@ import (
 	"google.golang.org/adk/v2/agent/workflowagent"
 	wf "google.golang.org/adk/v2/workflow"
 
-	"github.com/yogprajapati/sales-agentic/services"
+	"github.com/yogprajapati/truelead-backend/services"
 )
 
 // NewEnrichmentGraph builds the full lead enrichment graph:

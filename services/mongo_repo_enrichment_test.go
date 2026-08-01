@@ -9,8 +9,8 @@ import (
 	"github.com/joho/godotenv"
 	"go.mongodb.org/mongo-driver/v2/bson"
 
-	"github.com/yogprajapati/sales-agentic/config"
-	"github.com/yogprajapati/sales-agentic/models"
+	"github.com/yogprajapati/truelead-backend/config"
+	"github.com/yogprajapati/truelead-backend/models"
 )
 
 // newTestRepo connects to the MongoDB configured via MONGO_URI (loaded from

@@ -17,9 +17,9 @@ import (
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
 
-	"github.com/yogprajapati/sales-agentic/config"
-	"github.com/yogprajapati/sales-agentic/models"
-	"github.com/yogprajapati/sales-agentic/services"
+	"github.com/yogprajapati/truelead-backend/config"
+	"github.com/yogprajapati/truelead-backend/models"
+	"github.com/yogprajapati/truelead-backend/services"
 )
 
 // SearchResult is one organic result from a SerpApi Google search.

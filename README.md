@@ -11,8 +11,8 @@ history, and known limitations.
 
 - Go 1.26+
 - A running MongoDB instance (local or Atlas)
-- An Azure OpenAI resource with two chat-completion deployments (can be the
-  same deployment for both — see `AZURE_OPENAI_DEPLOYMENT_MINI`/`_GPT4O` below)
+- A [Gemini API key](https://aistudio.google.com/apikey) (Google AI Studio
+  free tier — see `GEMINI_MODEL_FLASH_LITE`/`_FLASH` below)
 - A [SerpApi](https://serpapi.com/manage-api-key) API key (free tier: 250
   searches/month)
 
@@ -24,7 +24,7 @@ history, and known limitations.
    ```
 2. Required variables (the app fails fast at startup listing anything missing):
    - `MONGO_URI`
-   - `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_DEPLOYMENT_MINI`, `AZURE_OPENAI_DEPLOYMENT_GPT4O`
+   - `GEMINI_API_KEY`
    - `SERPAPI_API_KEY`
    - `OUR_COMPANY_PROFILE` — a short description of **your own company's**
      business (industry, services offered). This is not required to start
@@ -45,7 +45,7 @@ Or without building a binary first:
 go run .
 ```
 
-Logs (Mongo connection, Azure/graph startup checks, Gin request logs) print
+Logs (Mongo connection, Gemini/graph startup checks, Gin request logs) print
 directly to the terminal — there is no file-based logging in the
 application itself. If you want to capture logs to a file for later
 review, redirect the process's own output yourself (e.g.
@@ -61,7 +61,8 @@ enrichment goroutines, then closes the Mongo connection before exiting.
 A sample lead sheet with **real** company data is at
 `testdata/sample_leads.csv` (3 real Ahmedabad-based IT companies, with real
 websites and GST numbers). Using it end-to-end costs a few SerpApi queries
-and a handful of Azure OpenAI calls — cheap, but not free, so don't loop
+(not free — 250/month on the free tier) and a handful of Gemini calls
+(free tier, but rate-limited — see `GEMINI_API_KEY` above), so don't loop
 this in CI.
 
 ```bash
@@ -106,7 +107,7 @@ curl -s -X POST http://localhost:8080/api/v1/leads/<LEAD_ID>/review \
 A `run_status: succeeded` response means the graph completed without a hard
 error — it does **not** by itself prove the research/financial data is
 accurate. Worth spot-checking, especially the first time you run this
-against a new Azure deployment or after touching `llm/azure_client.go`:
+against a new Gemini API key or after touching `llm/gemini_client.go`:
 
 - `research_data.summary` (Mongo) should read like a real, specific summary
   of the company, with real source URLs — not a generic non-answer like

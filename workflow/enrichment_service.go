@@ -11,8 +11,8 @@ import (
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/genai"
 
-	"github.com/yogprajapati/sales-agentic/models"
-	"github.com/yogprajapati/sales-agentic/services"
+	"github.com/yogprajapati/truelead-backend/models"
+	"github.com/yogprajapati/truelead-backend/services"
 )
 
 // enrichmentUserID is fixed since there's no multi-tenant user concept yet;
@@ -55,9 +55,12 @@ func NewEnrichmentService(repo *services.MongoRepo, graphAgent agent.Agent) (*En
 // RecommendationAgent's output reflects the actual logged-in company
 // rather than a global constant. On success, persistNode (inside the
 // graph) has already written ResearchData/FinancialData/Report/
-// EnrichmentRun; on failure, runOne records the failure itself since
-// persistNode never ran. The returned error, if any, is what Asynq uses
-// to decide whether to retry the task (see workflow/task_queue.go).
+// EnrichmentRun. On failure, this only resets the run to "running" for
+// the next attempt — it does NOT mark the lead failed or record the
+// error as terminal, since Asynq may still retry this task (see
+// RecordFailedAttempt, called from workflow/task_queue.go once the
+// caller knows whether this was truly the final attempt). The returned
+// error, if any, is what Asynq uses to decide whether to retry.
 func (s *EnrichmentService) runOne(ctx context.Context, lead models.Lead, companyProfile string) error {
 	if err := s.repo.UpsertEnrichmentRun(ctx, &models.EnrichmentRun{
 		LeadID: lead.ID, BatchID: lead.BatchID,
@@ -68,27 +71,38 @@ func (s *EnrichmentService) runOne(ctx context.Context, lead models.Lead, compan
 
 	seed := genai.NewContentFromText(leadSeedPrompt(lead, companyProfile), genai.RoleUser)
 
-	var runErr error
 	for _, err := range s.runner.Run(ctx, enrichmentUserID, lead.ID.Hex(), seed, agent.RunConfig{}) {
 		if err != nil {
-			runErr = err
-			break
+			return err
 		}
 	}
-	if runErr == nil {
-		return nil
-	}
+	return nil
+}
 
-	if err := s.repo.UpdateLeadStatus(ctx, lead.ID, models.LeadStatusFailed); err != nil {
-		log.Printf("mark lead %s failed: %v", lead.ID.Hex(), err)
+// RecordFailedAttempt persists the outcome of one failed runOne attempt.
+// Every attempt gets its error message and retry count recorded on the
+// enrichment run (so it's visible even mid-retry, instead of getting
+// silently wiped by the next attempt's "running" reset), but the lead
+// itself is only marked failed once final is true — i.e. once the caller
+// (workflow/task_queue.go, which owns Asynq's retry bookkeeping) knows no
+// more retries are left. Marking the lead failed on every attempt,
+// including ones about to be retried, would show a misleading "Failed"
+// status in the UI for a lead that's actually still in flight.
+func (s *EnrichmentService) RecordFailedAttempt(ctx context.Context, lead models.Lead, retryCount int, runErr error, final bool) {
+	status := models.RunStatusRunning
+	if final {
+		status = models.RunStatusFailed
+		if err := s.repo.UpdateLeadStatus(ctx, lead.ID, models.LeadStatusFailed); err != nil {
+			log.Printf("mark lead %s failed: %v", lead.ID.Hex(), err)
+		}
 	}
 	if err := s.repo.UpsertEnrichmentRun(ctx, &models.EnrichmentRun{
 		LeadID: lead.ID, BatchID: lead.BatchID,
-		Stage: models.StageResearching, Status: models.RunStatusFailed, Error: runErr.Error(),
+		Stage: models.StageResearching, Status: status, Error: runErr.Error(),
+		RetryCount: retryCount,
 	}); err != nil {
 		log.Printf("record enrichment failure for lead %s: %v", lead.ID.Hex(), err)
 	}
-	return runErr
 }
 
 // leadSeedPrompt builds the text that seeds the graph's Start node — the

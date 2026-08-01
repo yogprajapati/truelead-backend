@@ -14,7 +14,7 @@ import (
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
 
-	"github.com/yogprajapati/sales-agentic/config"
+	"github.com/yogprajapati/truelead-backend/config"
 )
 
 const maxPageTextChars = 2000

@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/yogprajapati/sales-agentic/models"
+	"github.com/yogprajapati/truelead-backend/models"
 )
 
 // Test data is a real company (Technowire Data Science Limited, Ahmedabad),

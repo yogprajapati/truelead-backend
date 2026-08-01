@@ -12,8 +12,8 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
-	"github.com/yogprajapati/sales-agentic/config"
-	"github.com/yogprajapati/sales-agentic/models"
+	"github.com/yogprajapati/truelead-backend/config"
+	"github.com/yogprajapati/truelead-backend/models"
 )
 
 // MongoRepo wraps the MongoDB client and the collections this system uses.
@@ -27,11 +27,12 @@ type MongoRepo struct {
 	financialData   *mongo.Collection
 	reports         *mongo.Collection
 	enrichmentRuns  *mongo.Collection
-	users           *mongo.Collection
-	refreshTokens   *mongo.Collection
-	deadLetterLeads *mongo.Collection
-	companyLookups  *mongo.Collection
-	recentSearches  *mongo.Collection
+	users               *mongo.Collection
+	refreshTokens       *mongo.Collection
+	passwordResetTokens *mongo.Collection
+	deadLetterLeads     *mongo.Collection
+	companyLookups      *mongo.Collection
+	recentSearches      *mongo.Collection
 }
 
 // NewMongoRepo connects to MongoDB, verifies connectivity with a ping, and
@@ -61,11 +62,12 @@ func NewMongoRepo(ctx context.Context, cfg config.Mongo) (*MongoRepo, error) {
 		financialData:   db.Collection("financial_data"),
 		reports:         db.Collection("reports"),
 		enrichmentRuns:  db.Collection("enrichment_runs"),
-		users:           db.Collection("users"),
-		refreshTokens:   db.Collection("refresh_tokens"),
-		deadLetterLeads: db.Collection("dead_letter_leads"),
-		companyLookups:  db.Collection("company_lookups"),
-		recentSearches:  db.Collection("recent_searches"),
+		users:               db.Collection("users"),
+		refreshTokens:       db.Collection("refresh_tokens"),
+		passwordResetTokens: db.Collection("password_reset_tokens"),
+		deadLetterLeads:     db.Collection("dead_letter_leads"),
+		companyLookups:      db.Collection("company_lookups"),
+		recentSearches:      db.Collection("recent_searches"),
 	}
 
 	if err := repo.ensureIndexes(connectCtx); err != nil {
@@ -136,6 +138,29 @@ func (r *MongoRepo) ensureIndexes(ctx context.Context) error {
 		Options: options.Index().SetExpireAfterSeconds(0),
 	}); err != nil {
 		return fmt.Errorf("create refresh_tokens expires_at ttl index: %w", err)
+	}
+
+	// Mirrors the refresh_tokens index block above exactly: unique on the
+	// hash (lookup key), plain on user_id (backs InvalidatePriorTokensForUser's
+	// bulk update), and a cleanup-only TTL on expires_at — the app always
+	// checks ExpiresAt explicitly in ConsumePasswordResetToken and never
+	// relies on Mongo's TTL sweep for security-critical expiry timing.
+	if _, err := r.passwordResetTokens.Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys:    bson.D{{Key: "token_hash", Value: 1}},
+		Options: options.Index().SetUnique(true),
+	}); err != nil {
+		return fmt.Errorf("create password_reset_tokens token_hash index: %w", err)
+	}
+	if _, err := r.passwordResetTokens.Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys: bson.D{{Key: "user_id", Value: 1}},
+	}); err != nil {
+		return fmt.Errorf("create password_reset_tokens user_id index: %w", err)
+	}
+	if _, err := r.passwordResetTokens.Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys:    bson.D{{Key: "expires_at", Value: 1}},
+		Options: options.Index().SetExpireAfterSeconds(0),
+	}); err != nil {
+		return fmt.Errorf("create password_reset_tokens expires_at ttl index: %w", err)
 	}
 
 	if _, err := r.batches.Indexes().CreateOne(ctx, mongo.IndexModel{
@@ -374,6 +399,114 @@ func (r *MongoRepo) UpdateLeadStatus(ctx context.Context, id bson.ObjectID, stat
 	)
 	if err != nil {
 		return fmt.Errorf("update lead status: %w", err)
+	}
+	return nil
+}
+
+// RetryLead atomically transitions a failed lead back to pending and bumps
+// its manual retry count in one Mongo operation. The {status: "failed"}
+// filter means two concurrent retry clicks can't both succeed — the
+// second finds no matching document, since the first already flipped the
+// status — and the manual_retry_count filter enforces maxRetries without
+// a separate read-then-check race. The $or half of that filter covers
+// leads inserted before ManualRetryCount existed, which lack the field
+// entirely rather than holding an explicit 0 (Mongo's $lt does not match
+// a missing field, so without this they could never be retried at all).
+// Returns (nil, nil) if no document matched — the caller
+// (handlers/enrichment.go) does its own read first to tell "not
+// found"/"not owned" apart from "not failed" or "retry cap reached" for a
+// precise error message.
+func (r *MongoRepo) RetryLead(ctx context.Context, id, userID bson.ObjectID, maxRetries int) (*models.Lead, error) {
+	var lead models.Lead
+	err := r.leads.FindOneAndUpdate(ctx,
+		bson.D{
+			{Key: "_id", Value: id},
+			{Key: "user_id", Value: userID},
+			{Key: "status", Value: models.LeadStatusFailed},
+			{Key: "$or", Value: bson.A{
+				bson.D{{Key: "manual_retry_count", Value: bson.D{{Key: "$exists", Value: false}}}},
+				bson.D{{Key: "manual_retry_count", Value: bson.D{{Key: "$lt", Value: maxRetries}}}},
+			}},
+		},
+		bson.D{
+			{Key: "$set", Value: bson.D{
+				{Key: "status", Value: models.LeadStatusPending},
+				{Key: "updated_at", Value: time.Now().UTC()},
+			}},
+			{Key: "$inc", Value: bson.D{{Key: "manual_retry_count", Value: 1}}},
+		},
+		options.FindOneAndUpdate().SetReturnDocument(options.After),
+	).Decode(&lead)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("retry lead: %w", err)
+	}
+	return &lead, nil
+}
+
+// DeleteLead removes a lead the caller owns, regardless of its status, and
+// returns the deleted document (so the caller can clean up its
+// dependents/decrement the owning batch's TotalLeads) or (nil, nil) if no
+// document matched (not found, or not owned by userID).
+//
+// Deleting a lead that's actively mid-enrichment is allowed but not
+// perfectly race-free: a task already in flight when this runs holds its
+// own snapshot of the lead and doesn't re-check Mongo before writing back
+// research_data/financial_data/reports/enrichment_runs, so a narrow window
+// exists where those child records reappear after this delete. That
+// write-back is keyed by lead_id with no foreign-key enforcement, so the
+// practical effect is an orphaned, unreferenced document — not corrupted
+// or resurrected-looking data, since every read path goes through the
+// (now-gone) lead first. Accepted tradeoff for keeping delete available
+// on any status rather than only "failed".
+func (r *MongoRepo) DeleteLead(ctx context.Context, id, userID bson.ObjectID) (*models.Lead, error) {
+	var lead models.Lead
+	err := r.leads.FindOneAndDelete(ctx,
+		bson.D{{Key: "_id", Value: id}, {Key: "user_id", Value: userID}},
+	).Decode(&lead)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("delete lead: %w", err)
+	}
+	return &lead, nil
+}
+
+// DeleteLeadDependents removes every other collection's records tied to
+// leadID (research_data, financial_data, reports, enrichment_runs) — best
+// effort, since by the time this runs the lead document itself is already
+// gone; a dependent that fails to clean up becomes an orphan, not a
+// dangling reference anything else reads through. dead_letter_leads is
+// deliberately excluded — see models.DeadLetterLead's doc comment, it's
+// designed to outlive the lead it describes.
+func (r *MongoRepo) DeleteLeadDependents(ctx context.Context, leadID bson.ObjectID) error {
+	filter := bson.D{{Key: "lead_id", Value: leadID}}
+	var errs []error
+	for _, coll := range []*mongo.Collection{r.researchData, r.financialData, r.reports, r.enrichmentRuns} {
+		if _, err := coll.DeleteMany(ctx, filter); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", coll.Name(), err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// DecrementBatchTotalLeads reduces a batch's TotalLeads by one after a
+// lead belonging to it is deleted. Best-effort/cosmetic — CompletedCount
+// and SucceededCount are left untouched (they reflect enrichment attempts
+// that already happened and shouldn't be rewritten retroactively), so a
+// deleted lead can leave those slightly stale relative to TotalLeads. That
+// mirrors this system's existing tolerance for eventual-consistency
+// rough edges in batch-level aggregates (see IncrementBatchProgress).
+func (r *MongoRepo) DecrementBatchTotalLeads(ctx context.Context, batchID bson.ObjectID) error {
+	_, err := r.batches.UpdateOne(ctx,
+		bson.D{{Key: "_id", Value: batchID}},
+		bson.D{{Key: "$inc", Value: bson.D{{Key: "total_leads", Value: -1}}}},
+	)
+	if err != nil {
+		return fmt.Errorf("decrement batch total leads: %w", err)
 	}
 	return nil
 }

@@ -10,7 +10,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
-	"github.com/yogprajapati/sales-agentic/models"
+	"github.com/yogprajapati/truelead-backend/models"
 )
 
 // UpsertResearchData replaces the research data for a lead (there is at
@@ -130,6 +130,7 @@ func (r *MongoRepo) UpsertEnrichmentRun(ctx context.Context, run *models.Enrichm
 				{Key: "stage", Value: run.Stage},
 				{Key: "status", Value: run.Status},
 				{Key: "error", Value: run.Error},
+				{Key: "retry_count", Value: run.RetryCount},
 				{Key: "updated_at", Value: time.Now().UTC()},
 			}},
 			{Key: "$setOnInsert", Value: bson.D{

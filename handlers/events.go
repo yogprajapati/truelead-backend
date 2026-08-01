@@ -9,8 +9,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"github.com/yogprajapati/sales-agentic/response"
-	"github.com/yogprajapati/sales-agentic/services"
+	"github.com/yogprajapati/truelead-backend/response"
+	"github.com/yogprajapati/truelead-backend/services"
 )
 
 // sseHeartbeatInterval bounds how long the stream can stay silent before
