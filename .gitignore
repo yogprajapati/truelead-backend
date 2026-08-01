@@ -10,9 +10,7 @@
 
 # Runtime data
 /uploads/*
-/reports/*
 !/uploads/.gitkeep
-!/reports/.gitkeep
 
 # IDE
 .vscode/

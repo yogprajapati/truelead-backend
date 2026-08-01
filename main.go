@@ -42,9 +42,6 @@ func main() {
 	if err := os.MkdirAll(cfg.Files.UploadsDir, 0o755); err != nil {
 		log.Fatalf("create uploads dir: %v", err)
 	}
-	if err := os.MkdirAll(cfg.Files.ReportsDir, 0o755); err != nil {
-		log.Fatalf("create reports dir: %v", err)
-	}
 	if err := repo.EnsureSearchCacheTTL(ctx, cfg.SerpApi.CacheTTL); err != nil {
 		log.Fatalf("search cache ttl index: %v", err)
 	}

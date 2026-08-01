@@ -40,7 +40,6 @@ type Gemini struct {
 // Files holds file storage settings.
 type Files struct {
 	UploadsDir      string
-	ReportsDir      string
 	MaxUploadSizeMB int64
 }
 
@@ -172,7 +171,6 @@ func Load() (*Config, error) {
 		},
 		Files: Files{
 			UploadsDir:      getEnv("UPLOADS_DIR", "uploads"),
-			ReportsDir:      getEnv("REPORTS_DIR", "reports"),
 			MaxUploadSizeMB: getEnvInt64("MAX_UPLOAD_SIZE_MB", 20),
 		},
 		SerpApi: SerpApi{
