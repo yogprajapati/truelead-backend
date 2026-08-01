@@ -1,0 +1,23 @@
+# Environment
+.env
+
+# Build artifacts
+/sales-agentic
+/sales-agentic.exe
+*.exe
+*.test
+*.out
+
+# Runtime data
+/uploads/*
+/reports/*
+!/uploads/.gitkeep
+!/reports/.gitkeep
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db

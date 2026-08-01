@@ -1,0 +1,16 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(gofmt -w llm/azure_client.go workflow/agents.go)",
+      "Bash(echo \"BUILD:$?\")",
+      "Bash(go vet *)",
+      "Bash(echo \"VET:$?\")",
+      "Bash(go test *)",
+      "Bash(curl -s -o /dev/null -w \"healthz: %{http_code}\\\\n\" http://localhost:8080/healthz)",
+      "Bash(curl -s -X POST http://localhost:8080/api/v1/batches/6a4a6b1bf1fdffefd454023b/start)",
+      "Bash(curl -s http://localhost:8080/api/v1/leads/6a4a6b1bf1fdffefd454023c/status)",
+      "Bash(curl -s -X POST http://localhost:8080/api/v1/batches/6a4a6b90f1fdffefd454023e/start)",
+      "Bash(curl -s http://localhost:8080/api/v1/leads/6a4a6b90f1fdffefd454023f/status)"
+    ]
+  }
+}
